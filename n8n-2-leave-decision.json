@@ -1,0 +1,210 @@
+{
+  "name": "Live Eats — Leave Decision",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "leave-decision",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-dec",
+      "name": "Webhook (Decision Link)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-460, 0],
+      "webhookId": "leave-decision"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "/* ============ SYSTEM CONFIGURATION — keep identical to workflow 1 ============ */\nconst CONFIG = {\n  driveItemId: 'PUT-GRAPH-ITEM-ID-HERE',\n  signingSecret: $env.LEAVE_SIGNING_SECRET || 'CHANGE-ME-32-BYTE-HEX',\n  notifyFromLabel: 'Live Eats HR',\n};\n\nconst crypto = require('crypto');\nconst q = $input.first().json.query || {};\nconst payload = q.d;\nconst sig = q.s;\n\nfunction fail(msg) {\n  return [{ json: { ok: false, CONFIG, message: msg } }];\n}\n\nif (!payload || !sig) return fail('This link is malformed.');\n\nconst expected = crypto.createHmac('sha256', CONFIG.signingSecret).update(payload).digest('hex');\nconst a = Buffer.from(expected);\nconst b = Buffer.from(String(sig));\nif (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n  return fail('This link failed its signature check and was not accepted.');\n}\n\nlet data;\ntry { data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); }\ncatch (e) { return fail('This link could not be read.'); }\n\nif (!data.exp || Date.now() > data.exp) {\n  return fail('This approval link has expired. Ask IT to re-issue it.');\n}\nif (!['Approved', 'Rejected'].includes(data.decision) || !['Manager', 'GM'].includes(data.stage)) {\n  return fail('This link carries an invalid instruction.');\n}\n\nreturn [{\n  json: {\n    ok: true,\n    CONFIG,\n    applicationId: data.applicationId,\n    stage: data.stage,\n    decision: data.decision,\n    matchKey: `${data.applicationId}|${data.stage}`,\n    rejectionReason: (q.reason || '').toString().slice(0, 300),\n  },\n}];"
+      },
+      "id": "verify",
+      "name": "Verify Signed Link",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-240, 0]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-valid",
+      "name": "Link Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [-20, 0]
+    },
+
+    {
+      "parameters": {
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "url": "=https://graph.microsoft.com/v1.0/me/drive/items/{{ $json.CONFIG.driveItemId }}/workbook/tables/tblDecisions/rows",
+        "options": {}
+      },
+      "id": "read-dec",
+      "name": "Read Existing Decisions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [200, -100]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const v = $('Verify Signed Link').first().json;\nconst rows = ($input.first().json.value || []).map(r => r.values[0]);\n\n// tblDecisions: 0 DecisionID | 1 DecidedAt | 2 ApplicationID | 3 Stage | 4 Decision | 5 ActorEmail | 6 RejectionReason | 7 MatchKey\nconst already = rows.find(r =>\n  String(r[2]).trim() === v.applicationId && String(r[3]).trim() === v.stage);\n\nif (already) {\n  return [{ json: {\n    ok: false,\n    alreadyDecided: true,\n    CONFIG: v.CONFIG,\n    applicationId: v.applicationId,\n    message: `This application was already marked ${already[4]} on ${already[1]}. No change was made.`,\n  } }];\n}\n\nconst decisionId = `DC-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;\n\nreturn [{ json: {\n  ok: true,\n  CONFIG: v.CONFIG,\n  applicationId: v.applicationId,\n  stage: v.stage,\n  decision: v.decision,\n  decisionRow: [\n    decisionId,\n    new Date().toISOString(),\n    v.applicationId,\n    v.stage,\n    v.decision,\n    '',\n    v.rejectionReason,\n    '',\n  ],\n} }];"
+      },
+      "id": "dedupe",
+      "name": "Guard Against Double Decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, -100]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-new",
+      "name": "First Decision?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [640, -100]
+    },
+
+    {
+      "parameters": {
+        "method": "POST",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "url": "=https://graph.microsoft.com/v1.0/me/drive/items/{{ $json.CONFIG.driveItemId }}/workbook/tables/tblDecisions/rows/add",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ index: null, values: [ $json.decisionRow ] }) }}",
+        "options": {}
+      },
+      "id": "append-dec",
+      "name": "Append to tblDecisions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [860, -200]
+    },
+
+    {
+      "parameters": {
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "url": "=https://graph.microsoft.com/v1.0/me/drive/items/{{ $('Guard Against Double Decision').first().json.CONFIG.driveItemId }}/workbook/tables/tblApplications/rows",
+        "options": {}
+      },
+      "id": "read-app",
+      "name": "Read Application Row",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, -200]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const d = $('Guard Against Double Decision').first().json;\nconst rows = ($input.first().json.value || []).map(r => r.values[0]);\nconst app = rows.find(r => String(r[0]).trim() === d.applicationId) || [];\n\nreturn [{ json: {\n  CONFIG: d.CONFIG,\n  applicationId: d.applicationId,\n  decision: d.decision,\n  stage: d.stage,\n  empId: app[2] || '',\n  leaveType: app[3] || '',\n  startDate: app[4] || '',\n  endDate: app[5] || '',\n  totalDays: app[6] || '',\n} }];"
+      },
+      "id": "shape",
+      "name": "Shape Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, -200]
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "subject": "=Your leave application {{ $json.applicationId }} was {{ $json.decision }}",
+        "bodyContent": "={{ `<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#222\"><h2 style=\"color:#1F3864;margin:0 0 12px\">Leave application ${$json.decision}</h2><table cellpadding=\"6\" style=\"border-collapse:collapse\"><tr><td><b>Reference</b></td><td>${$json.applicationId}</td></tr><tr><td><b>Leave type</b></td><td>${$json.leaveType}</td></tr><tr><td><b>Dates</b></td><td>${$json.startDate} to ${$json.endDate}</td></tr><tr><td><b>Total days</b></td><td>${$json.totalDays}</td></tr><tr><td><b>Decision</b></td><td><b>${$json.decision}</b> (${$json.stage})</td></tr></table><p style=\"color:#666;font-size:12px\">Automated message from the Live Eats leave system.</p></div>` }}",
+        "toRecipients": "={{ $json.empId }}",
+        "additionalFields": { "bodyContentType": "html" }
+      },
+      "id": "mail-emp",
+      "name": "Notify Applicant",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [1520, -200]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ `<!doctype html><meta name=viewport content=\"width=device-width,initial-scale=1\"><div style=\"font-family:Arial,sans-serif;max-width:520px;margin:14vh auto;text-align:center;color:#222\"><div style=\"font-size:44px\">${$json.decision==='Approved'?'&#10003;':'&#10007;'}</div><h1 style=\"color:#1F3864;font-size:22px\">Recorded as ${$json.decision}</h1><p style=\"color:#555\">Application <b>${$json.applicationId}</b> has been saved and the applicant has been notified.</p><p style=\"color:#999;font-size:12px\">You can close this tab.</p></div>` }}",
+        "options": { "responseCode": 200, "responseHeaders": { "entries": [ { "name": "Content-Type", "value": "text/html; charset=utf-8" } ] } }
+      },
+      "id": "resp-done",
+      "name": "Respond Confirmation Page",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1740, -200]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ `<!doctype html><meta name=viewport content=\"width=device-width,initial-scale=1\"><div style=\"font-family:Arial,sans-serif;max-width:520px;margin:14vh auto;text-align:center;color:#222\"><div style=\"font-size:44px;color:#B02A2A\">&#9888;</div><h1 style=\"color:#B02A2A;font-size:22px\">Not recorded</h1><p style=\"color:#555\">${$json.message}</p><p style=\"color:#999;font-size:12px\">Contact IT if you believe this is an error.</p></div>` }}",
+        "options": { "responseCode": 400, "responseHeaders": { "entries": [ { "name": "Content-Type", "value": "text/html; charset=utf-8" } ] } }
+      },
+      "id": "resp-bad",
+      "name": "Respond Rejected Link",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [640, 220]
+    }
+  ],
+
+  "connections": {
+    "Webhook (Decision Link)": { "main": [[{ "node": "Verify Signed Link", "type": "main", "index": 0 }]] },
+    "Verify Signed Link":      { "main": [[{ "node": "Link Valid?", "type": "main", "index": 0 }]] },
+    "Link Valid?": {
+      "main": [
+        [{ "node": "Read Existing Decisions", "type": "main", "index": 0 }],
+        [{ "node": "Respond Rejected Link", "type": "main", "index": 0 }]
+      ]
+    },
+    "Read Existing Decisions": { "main": [[{ "node": "Guard Against Double Decision", "type": "main", "index": 0 }]] },
+    "Guard Against Double Decision": { "main": [[{ "node": "First Decision?", "type": "main", "index": 0 }]] },
+    "First Decision?": {
+      "main": [
+        [{ "node": "Append to tblDecisions", "type": "main", "index": 0 }],
+        [{ "node": "Respond Rejected Link", "type": "main", "index": 0 }]
+      ]
+    },
+    "Append to tblDecisions":  { "main": [[{ "node": "Read Application Row", "type": "main", "index": 0 }]] },
+    "Read Application Row":    { "main": [[{ "node": "Shape Notification", "type": "main", "index": 0 }]] },
+    "Shape Notification":      { "main": [[{ "node": "Notify Applicant", "type": "main", "index": 0 }]] },
+    "Notify Applicant":        { "main": [[{ "node": "Respond Confirmation Page", "type": "main", "index": 0 }]] }
+  },
+
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}

@@ -1,0 +1,235 @@
+{
+  "name": "Live Eats — Leave Submit",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "OPTIONS",
+        "path": "leave-submit",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wh-options",
+      "name": "Webhook (CORS preflight)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-460, 460],
+      "webhookId": "leave-submit-options"
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "",
+        "options": {
+          "responseCode": 204,
+          "responseHeaders": {
+            "entries": [
+              { "name": "Access-Control-Allow-Origin", "value": "https://sumon-workstation.github.io" },
+              { "name": "Access-Control-Allow-Methods", "value": "POST, OPTIONS" },
+              { "name": "Access-Control-Allow-Headers", "value": "Content-Type" },
+              { "name": "Access-Control-Max-Age", "value": "86400" }
+            ]
+          }
+        }
+      },
+      "id": "resp-options",
+      "name": "Respond Preflight",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [-200, 460]
+    },
+
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leave-submit",
+        "responseMode": "responseNode",
+        "options": { "rawBody": false }
+      },
+      "id": "wh-post",
+      "name": "Webhook (Submit)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-460, 0],
+      "webhookId": "leave-submit-post"
+    },
+
+    {
+      "parameters": {
+        "jsCode": "/* ================= SYSTEM CONFIGURATION — EDIT HERE ONLY =================\n * Everything the workflow needs is defined in this node.\n * ======================================================================== */\nconst CONFIG = {\n  // Microsoft Graph drive item id of Live - Leave data.xlsx.\n  // Get it from: GET https://graph.microsoft.com/v1.0/me/drive/root:/Live - Leave data.xlsx\n  driveItemId: 'PUT-GRAPH-ITEM-ID-HERE',\n\n  // Public base URL of this n8n instance (used to build approve/reject links).\n  publicBaseUrl: 'https://n8n.livecorps.com',\n\n  // Shared secret for signing decision links. Generate once:  openssl rand -hex 32\n  // Store it as an n8n environment variable and reference it here.\n  signingSecret: $env.LEAVE_SIGNING_SECRET || 'CHANGE-ME-32-BYTE-HEX',\n\n  defaultManagerEmail: 'nachim@livecorps.com',\n  gmApprovalRequired: false,\n  gmEmail: '',\n  linkValidityHours: 168,\n\n  allowedOrigin: 'https://sumon-workstation.github.io',\n  allowedLeaveTypes: [\n    'Annual Leave', 'Sick Leave', 'Discretionary / Casual Leave',\n    'Maternity / Paternity Leave', 'Medical Leave', 'Leave Without Pay', 'Other'\n  ],\n  maxDaysPerApplication: 30,\n  empIdPattern: /^LE-[A-Z]{3}-\\d{4}$/,\n};\n\nconst b = $input.first().json.body || {};\nconst errors = [];\n\nconst str = (v) => (typeof v === 'string' ? v.trim() : '');\nconst isDate = (v) => /^\\d{4}-\\d{2}-\\d{2}$/.test(v) && !isNaN(Date.parse(v));\n\nconst empId = str(b.empId).toUpperCase();\nif (!CONFIG.empIdPattern.test(empId)) errors.push('Invalid Employee ID format.');\nif (!CONFIG.allowedLeaveTypes.includes(str(b.leaveType))) errors.push('Invalid leave type.');\nif (!isDate(str(b.startDate))) errors.push('Invalid start date.');\nif (!isDate(str(b.endDate))) errors.push('Invalid end date.');\nif (isDate(str(b.startDate)) && isDate(str(b.endDate)) && new Date(b.endDate) < new Date(b.startDate))\n  errors.push('End date precedes start date.');\n\nconst days = Number(b.totalDays);\nif (!(days > 0) || days > CONFIG.maxDaysPerApplication) errors.push('Invalid day count.');\nif (!str(b.reason)) errors.push('Reason is required.');\n\nif (errors.length) {\n  return [{ json: { valid: false, error: 'VALIDATION', message: errors[0], CONFIG } }];\n}\n\nreturn [{\n  json: {\n    valid: true,\n    CONFIG,\n    application: {\n      empId,\n      leaveType: str(b.leaveType),\n      startDate: str(b.startDate),\n      endDate: str(b.endDate),\n      totalDays: days,\n      halfDay: str(b.halfDay) === 'Yes' ? 'Yes' : 'No',\n      reason: str(b.reason).slice(0, 500),\n      handoverTo: str(b.handoverTo).slice(0, 120),\n      contactDuringLeave: str(b.contactDuringLeave).slice(0, 60),\n      submittedAt: new Date().toISOString(),\n    },\n  },\n}];"
+      },
+      "id": "cfg",
+      "name": "Config + Validate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-240, 0]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-valid",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [-20, 0]
+    },
+
+    {
+      "parameters": {
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "url": "=https://graph.microsoft.com/v1.0/me/drive/items/{{ $json.CONFIG.driveItemId }}/workbook/tables/tblEmployees/rows",
+        "options": {}
+      },
+      "id": "get-emp",
+      "name": "Read Employee Master",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [200, -100]
+    },
+
+    {
+      "parameters": {
+        "jsCode": "const prev = $('Config + Validate').first().json;\nconst CONFIG = prev.CONFIG;\nconst app = prev.application;\nconst rows = ($input.first().json.value || []).map(r => r.values[0]);\n\n// Employees table column order:\n// 0 EmpID | 1 Name | 2 Work Email | 3 Dept | 4 Designation | 5 Mgr Name | 6 Mgr Email\n// 7 Joining | 8 Status | 9 Gross | 10 PerDay | 11..15 entitlements\nconst emp = rows.find(r => String(r[0]).trim().toUpperCase() === app.empId);\n\nif (!emp) {\n  return [{ json: { ok: false, error: 'UNKNOWN_EMPLOYEE', message: 'Employee ID not found in master list.', CONFIG } }];\n}\nif (String(emp[8]).trim().toLowerCase() !== 'active') {\n  return [{ json: { ok: false, error: 'INACTIVE_EMPLOYEE', message: 'This employee is not active.', CONFIG } }];\n}\n\nconst crypto = require('crypto');\n\n// Application id: LV-<year>-<zero padded sequence based on existing rows count>\nconst year = new Date().getFullYear();\nconst seq = String(Date.now()).slice(-6);\nconst applicationId = `LV-${year}-${seq}`;\n\nconst managerEmail = String(emp[6] || '').trim() || CONFIG.defaultManagerEmail;\nconst expiresAt = Date.now() + CONFIG.linkValidityHours * 3600 * 1000;\n\nfunction signedLink(stage, decision) {\n  const payload = Buffer.from(JSON.stringify({\n    applicationId, stage, decision, exp: expiresAt,\n  })).toString('base64url');\n  const sig = crypto.createHmac('sha256', CONFIG.signingSecret).update(payload).digest('hex');\n  return `${CONFIG.publicBaseUrl}/webhook/leave-decision?d=${payload}&s=${sig}`;\n}\n\nreturn [{\n  json: {\n    ok: true,\n    CONFIG,\n    applicationId,\n    application: app,\n    employee: {\n      name: emp[1], email: emp[2], department: emp[3],\n      designation: emp[4], managerName: emp[5], managerEmail,\n    },\n    links: {\n      approve: signedLink('Manager', 'Approved'),\n      reject:  signedLink('Manager', 'Rejected'),\n    },\n    excelRow: [\n      applicationId, app.submittedAt, app.empId, app.leaveType,\n      app.startDate, app.endDate, app.totalDays, app.halfDay,\n      app.reason, app.handoverTo, app.contactDuringLeave,\n    ],\n  },\n}];"
+      },
+      "id": "resolve",
+      "name": "Resolve Employee + Sign Links",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, -100]
+    },
+
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "version": 2 },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-emp",
+      "name": "Employee OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [640, -100]
+    },
+
+    {
+      "parameters": {
+        "method": "POST",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "microsoftExcelOAuth2Api",
+        "url": "=https://graph.microsoft.com/v1.0/me/drive/items/{{ $json.CONFIG.driveItemId }}/workbook/tables/tblApplications/rows/add",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ index: null, values: [ $json.excelRow ] }) }}",
+        "options": {}
+      },
+      "id": "append-app",
+      "name": "Append to tblApplications",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [860, -200]
+    },
+
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "subject": "=Leave approval required — {{ $('Resolve Employee + Sign Links').first().json.employee.name }} ({{ $('Resolve Employee + Sign Links').first().json.applicationId }})",
+        "bodyContent": "={{ (() => { const d = $('Resolve Employee + Sign Links').first().json; const a = d.application; const e = d.employee; return `<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#222\">\n<h2 style=\"color:#1F3864;margin:0 0 12px\">Leave Application — Approval Required</h2>\n<table cellpadding=\"6\" style=\"border-collapse:collapse;font-size:14px\">\n<tr><td><b>Reference</b></td><td>${d.applicationId}</td></tr>\n<tr><td><b>Employee</b></td><td>${e.name} (${a.empId})</td></tr>\n<tr><td><b>Department</b></td><td>${e.department} — ${e.designation}</td></tr>\n<tr><td><b>Leave type</b></td><td>${a.leaveType}</td></tr>\n<tr><td><b>Dates</b></td><td>${a.startDate} to ${a.endDate}</td></tr>\n<tr><td><b>Total days</b></td><td>${a.totalDays}${a.halfDay==='Yes'?' (half day)':''}</td></tr>\n<tr><td><b>Reason</b></td><td>${a.reason}</td></tr>\n<tr><td><b>Handover to</b></td><td>${a.handoverTo || '—'}</td></tr>\n<tr><td><b>Contact on leave</b></td><td>${a.contactDuringLeave || '—'}</td></tr>\n</table>\n<p style=\"margin:24px 0\">\n<a href=\"${d.links.approve}\" style=\"background:#1E7B34;color:#fff;padding:11px 26px;text-decoration:none;border-radius:4px;font-weight:bold\">Approve</a>\n&nbsp;&nbsp;\n<a href=\"${d.links.reject}\" style=\"background:#B02A2A;color:#fff;padding:11px 26px;text-decoration:none;border-radius:4px;font-weight:bold\">Reject</a>\n</p>\n<p style=\"color:#666;font-size:12px\">These links are signed and expire in ${d.CONFIG.linkValidityHours} hours. Do not forward this email.</p>\n</div>`; })() }}",
+        "toRecipients": "={{ $('Resolve Employee + Sign Links').first().json.employee.managerEmail }}",
+        "additionalFields": { "bodyContentType": "html" }
+      },
+      "id": "mail-mgr",
+      "name": "Email Approver",
+      "type": "n8n-nodes-base.microsoftOutlook",
+      "typeVersion": 2,
+      "position": [1080, -200]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'ok', applicationId: $('Resolve Employee + Sign Links').first().json.applicationId }) }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              { "name": "Access-Control-Allow-Origin", "value": "https://sumon-workstation.github.io" }
+            ]
+          }
+        }
+      },
+      "id": "resp-ok",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1300, -200]
+    },
+
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', error: $json.error || 'VALIDATION', message: $json.message || 'Request rejected.' }) }}",
+        "options": {
+          "responseCode": 400,
+          "responseHeaders": {
+            "entries": [
+              { "name": "Access-Control-Allow-Origin", "value": "https://sumon-workstation.github.io" }
+            ]
+          }
+        }
+      },
+      "id": "resp-err",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [860, 180]
+    }
+  ],
+
+  "connections": {
+    "Webhook (CORS preflight)": { "main": [[{ "node": "Respond Preflight", "type": "main", "index": 0 }]] },
+    "Webhook (Submit)":         { "main": [[{ "node": "Config + Validate", "type": "main", "index": 0 }]] },
+    "Config + Validate":        { "main": [[{ "node": "Valid?", "type": "main", "index": 0 }]] },
+    "Valid?": {
+      "main": [
+        [{ "node": "Read Employee Master", "type": "main", "index": 0 }],
+        [{ "node": "Respond Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Read Employee Master":         { "main": [[{ "node": "Resolve Employee + Sign Links", "type": "main", "index": 0 }]] },
+    "Resolve Employee + Sign Links":{ "main": [[{ "node": "Employee OK?", "type": "main", "index": 0 }]] },
+    "Employee OK?": {
+      "main": [
+        [{ "node": "Append to tblApplications", "type": "main", "index": 0 }],
+        [{ "node": "Respond Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Append to tblApplications": { "main": [[{ "node": "Email Approver", "type": "main", "index": 0 }]] },
+    "Email Approver":            { "main": [[{ "node": "Respond Success", "type": "main", "index": 0 }]] }
+  },
+
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}
